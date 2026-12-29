@@ -1,0 +1,10 @@
+# Install facenet-pytorch separately (it would otherwise downgrade torch):
+#   pip install facenet-pytorch --no-deps
+torch>=2.6
+torchvision>=0.20
+timm>=1.0
+scikit-learn
+matplotlib
+numpy
+pillow
+tqdm

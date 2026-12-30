@@ -4,6 +4,8 @@
 
 This branch contains my image-level deepfake detector: every image goes through face detection (MTCNN), the face is cropped, and a pretrained Vision Transformer (ViT-B/16) fine-tuned on those crops predicts **Real** or **Fake**.
 
+Cross-dataset tests showed that no single model catches every kind of fake, so the final image pipeline combines **two detectors**: my fine-tuned ViT (for edited and swapped faces) and the pretrained Hugging Face model **CommunityForensics** (for fully AI-generated faces). See [Cross-dataset tests and detector choice](#cross-dataset-tests-and-detector-choice).
+
 ## Results so far
 
 | | Run 1 (Colab) | Run 2 (Kaggle) |
@@ -84,6 +86,57 @@ Confusion matrix (rows = true class, columns = predicted): Fake → [5157 Fake, 
 - The augmentation types were chosen **after** inspecting run 1's test errors. No test image was used for training, but this is still a design decision informed by the test set, so the run 2 test score may be slightly optimistic.
 - The remaining weakness is the same kind of error: **real faces called fake** (Real recall 0.90 vs Fake recall 0.99), mostly on degraded real photos.
 
+## Cross-dataset tests and detector choice
+
+A high score on one test set does not mean a model works on any uploaded photo. So I tested my run 2 model, and three pretrained deepfake detectors from Hugging Face, on **two different test sets**:
+
+- **Week 1 test set**: the test split above (edited and face-swapped images), 10,124 MTCNN face crops.
+- **140k Real and Fake Faces** ([Kaggle, xhlulu](https://www.kaggle.com/datasets/xhlulu/140k-real-and-fake-faces)), test split: 10,000 real photos (Flickr-Faces-HQ) and 10,000 faces generated from scratch by StyleGAN. Cropped with exactly the same MTCNN settings as the training data; MTCNN found no face in 9 real and 2 fake images, leaving 19,989 faces. This dataset was **only used for testing**, never for training.
+
+The Hugging Face models were loaded with `AutoImageProcessor` and `AutoModelForImageClassification`, so each one gets its own preprocessing (input size, mean and std). The probability of "real" is looked up by label name, because the models order their labels differently.
+
+| Model | Week 1 test (acc / AUC) | 140k StyleGAN (acc / AUC) |
+|---|---|---|
+| My fine-tuned ViT-B/16 (run 2) | **0.947 / 0.994** | 0.498 / 0.524 |
+| [buildborderless/CommunityForensics-DeepfakeDet-ViT](https://huggingface.co/buildborderless/CommunityForensics-DeepfakeDet-ViT) | 0.495 / 0.594 | **0.968 / 0.998** |
+| [prithivMLmods/Deep-Fake-Detector-Model](https://huggingface.co/prithivMLmods/Deep-Fake-Detector-Model) | 0.508 / 0.508 | 0.809 / 0.938 |
+| [dima806/deepfake_vs_real_image_detection](https://huggingface.co/dima806/deepfake_vs_real_image_detection) | not tested (see below) | 0.556 / 0.599 |
+| **My ViT + CommunityForensics combined** | **0.944 / 0.994** | **0.932 / 0.987** |
+
+### Why the models fail on the other dataset
+
+Each detector learned the traces of the fakes it was trained on, not "fakeness" in general. This is a well-known weakness of deepfake detectors. My interpretation of the results:
+
+- **My ViT** was trained on edited and swapped faces, where only the face area is changed. These fakes leave marks such as blending edges and colour mismatches. StyleGAN faces are generated as a whole, have no such seams, and are clean, high-quality photos, so to my model they look real: it calls 9,262 of 9,998 StyleGAN fakes "Real". An AUC of 0.52 means its scores do not separate the two classes at all, so a different cut-off would not help.
+- **CommunityForensics** (ViT-Small, 384 px) was trained on about 2.7 million fully generated images from 4,803 different generators ([paper, CVPR 2025](https://arxiv.org/abs/2411.04125)). It looks for generator traces in the whole image. In the Week 1 data, most of each image is a real photo and the images are also degraded (noise, pixelation, compression), which wipes out such traces. It misses 5,082 of the 5,215 Week 1 fakes.
+- **prithivMLmods** (SigLIP, 512 px) ranks StyleGAN faces reasonably well (AUC 0.94) but misses a third of them at the 0.5 cut-off, and is at chance level on the Week 1 data.
+- **dima806** (ViT-Base) states a 99.3% accuracy, but its [training notebook](https://www.kaggle.com/code/dima806/deepfake-vs-real-faces-detection-vit) uses data from "deepfake and real images", very likely the same dataset as my Week 1 data. Its score on my Week 1 test set would therefore not be a fair test, so I did not report it. On StyleGAN faces it is close to chance.
+
+### Why I use two detectors
+
+My ViT catches edited and swapped faces, CommunityForensics catches fully generated faces, and neither catches both. So the pipeline runs **both** on every face and uses the rule: **fake if either detector's probability of fake is at least 0.5** (the higher of the two scores is the combined fake score).
+
+| Both detectors combined | Fakes caught | Real faces called fake |
+|---|---|---|
+| Week 1 test set | 5,160 / 5,215 (98.9%) | 511 / 4,909 (10.4%) |
+| 140k test set | 9,954 / 9,998 (99.6%) | 1,311 / 9,991 (13.1%) |
+
+Almost no fake gets through, but the false alarms of both models add up: **10-13% of real faces are flagged as fake**. This is the main weakness of the combined detector.
+
+### Limitations
+- Each "winning" detector was tested on the kind of fake it was trained on (CommunityForensics most likely saw StyleGAN among its 4,803 generators), so both high scores are optimistic for random uploads. Neither has been tested on a third, unseen kind of fake (for example diffusion-generated faces or other face-swap methods).
+- The 0.5 cut-off has not been tuned. Tuning it on the **validation** sets (not the test sets) could reduce the false alarms.
+- A handful of example images (notebook 04) is a demo, not a measure of accuracy. The numbers above are the measured ones.
+
+## Image pipeline (notebook 04)
+
+For one uploaded photo:
+1. Convert to RGB and run MTCNN with `keep_all=True`, so **every** face with confidence > 0.9 is used (not only the centre face, as in training).
+2. Crop each face with the same square 30% margin and resize to 224x224, so faces look like the training crops.
+3. Run both detectors on all faces of the photo as one batch; combined fake score = the higher of the two.
+4. For every face, return its box, the crop, the verdict, confidence scores for both classes (fake and real, adding up to 1) and each detector's own score.
+5. If no face is found, return an empty result, so the app can say so instead of guessing.
+
 ## Repository structure
 
 ```
@@ -91,6 +144,8 @@ notebooks/
   01_colab_vit_run1.ipynb      # Colab: data download, MTCNN crop experiments, ViT run 1, test, error analysis
   02_kaggle_face_crop.ipynb    # Kaggle: MTCNN face cropping of the full dataset (saved as notebook output)
   03_kaggle_vit_run2.ipynb     # Kaggle: ViT run 2 (robustness augmentation, 10 epochs) + test
+  04_kaggle_pipeline.ipynb     # Kaggle (CPU): image pipeline, all faces -> both detectors -> verdict + scores
+  05_kaggle_cross_dataset_tests.ipynb  # Kaggle: 140k Real and Fake Faces test, Hugging Face models, combined detector
 results/
   confusion_matrix_run2.png
 requirements.txt
@@ -113,7 +168,8 @@ With PyTorch >= 2.6, set `os.environ["TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD"] = "1"` 
 Tested with torch 2.11, torchvision 0.26, timm 1.0.30 (Kaggle), Python 3.13.
 
 ## Next steps
+- Streamlit web app (`app.py`): upload an image, show the detected faces, the verdict (Real / AI-Manipulated) and both confidence scores; handle invalid files and photos without a face.
+- Tune the combined cut-off on the validation sets to reduce false alarms.
 - Compare with **EfficientNet-B0** and **ResNet-50** using the same crops, augmentation and schedule.
-- Inference on a single uploaded photo: MTCNN crop (same `crop_face` settings) → same eval transform → model, with a Real/Fake score for every detected face.
 - Short-video support: sample frames, detect and classify faces per frame, aggregate scores.
-- Streamlit / Gradio web app and deployment (Hugging Face Spaces or Streamlit Cloud), plus a demo video.
+- Deployment (Hugging Face Spaces or Streamlit Cloud), plus a demo video.
